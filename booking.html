@@ -90,6 +90,16 @@ button,input,select{font:inherit;}button{cursor:pointer;}
 .screen{display:none;}.screen.on{display:block;}
 .sticky-cta{position:fixed;bottom:calc(72px + env(safe-area-inset-bottom));left:0;right:0;max-width:520px;margin:0 auto;padding:10px 16px;background:linear-gradient(transparent,var(--bg) 30%);z-index:15;}
 #s-book{padding-bottom:80px;}
+/* 預約須知 overlay（首次預約出現一次） */
+.notice-mask{position:fixed;inset:0;z-index:40;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:center;}
+.notice-mask.on{display:flex;}
+.notice-card{background:var(--bg);border-radius:16px 16px 0 0;max-width:520px;width:100%;max-height:86vh;display:flex;flex-direction:column;padding:20px 18px calc(14px + env(safe-area-inset-bottom));}
+.notice-title{font-size:17px;font-weight:800;text-align:center;margin-bottom:10px;}
+.notice-body{overflow-y:auto;font-size:14px;line-height:1.7;color:var(--text);padding:2px 2px 10px;}
+.notice-body ol{padding-left:20px;margin:0;}
+.notice-body li{margin-bottom:8px;}
+.notice-agree{display:flex;align-items:center;gap:9px;padding:12px 2px;font-size:14px;font-weight:600;border-top:1px solid var(--border);}
+.notice-agree input{width:20px;height:20px;flex:none;accent-color:var(--teal);}
 </style>
 </head>
 <body>
@@ -238,6 +248,27 @@ button,input,select{font:inherit;}button{cursor:pointer;}
       <button class="tab on" id="tab-book" onclick="goTab('book')"><span class="ic">📅</span>預約</button>
       <button class="tab" id="tab-pkg" onclick="goTab('pkg')"><span class="ic">🎫</span>我的方案</button>
       <button class="tab" id="tab-my" onclick="goTab('my')"><span class="ic">📋</span>我的預約</button>
+    </div>
+  </div>
+
+  <!-- 預約須知（首次預約需同意一次；點背景可先關閉） -->
+  <div class="notice-mask" id="notice-mask" onclick="if(event.target===this)this.classList.remove('on')">
+    <div class="notice-card">
+      <div class="notice-title">預約須知</div>
+      <div class="notice-body">
+        <ol>
+          <li>預約送出後，需經調理師<strong>確認</strong>才算成立，確認後會透過 LINE 通知您。</li>
+          <li>如需<strong>取消或改期</strong>，請於前一天 21:00 前在本頁操作；超過時間請直接聯繫調理師。</li>
+          <li>付款方式：<strong>現金／轉帳</strong>。另有<strong>優惠方案</strong>可加購（買 10 送 2、買 20 送 6、買 30 送 10），方案點數於<strong>每次調理完成後才扣點</strong>，詳情歡迎詢問調理師。</li>
+          <li>無故未到者，可能影響後續預約資格，敬請見諒。</li>
+          <li>請攜帶<strong>輕便衣著</strong>更換（短褲、背心等寬鬆好活動的衣物）。</li>
+          <li>到達後請搭電梯至 <strong>5 樓</strong>，於門口旁置物櫃<strong>脫鞋</strong>放好後直接進門，調理師會出來迎接您。</li>
+          <li>停車資訊：機車——門口即有一排<strong>公有免費機車停車格</strong>；汽車——可停大樓旁<strong>義昌公園收費停車場</strong>（請由延平街進入）。</li>
+          <li>遲到超過 <strong>15 分鐘</strong>，時間照算恕不延長；若當天無法前來，請儘早告知。</li>
+        </ol>
+      </div>
+      <label class="notice-agree"><input type="checkbox" id="notice-chk" onchange="document.getElementById('notice-ok').disabled=!this.checked">我已閱讀並同意以上內容</label>
+      <button class="btn btn-primary" id="notice-ok" disabled onclick="agreeNotice()">同意並繼續預約</button>
     </div>
   </div>
 </div>
@@ -506,14 +537,29 @@ function selectSlot(start, btn) {
     `確認預約 ${d.getMonth()+1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}（${THERAPIST_LABEL[curTher]}・${curSessions} 節）`;
 }
 
+// ── 預約須知：首次預約需勾選同意一次，同意時間存手機並隨預約送出 ──
+const NOTICE_KEY = 'noticeAgreed_v1';
+let noticeOkThisSession = false;
+function noticeAgreedAt() { try { return localStorage.getItem(NOTICE_KEY) || ''; } catch (e) { return ''; } }
+function agreeNotice() {
+  noticeOkThisSession = true;
+  try { localStorage.setItem(NOTICE_KEY, new Date().toISOString()); } catch (e) {}
+  document.getElementById('notice-mask').classList.remove('on');
+  doBook();
+}
+
 async function doBook() {
   if (!selSlot) return;
+  if (!noticeOkThisSession && !noticeAgreedAt()) {
+    document.getElementById('notice-mask').classList.add('on');
+    return;
+  }
   const btn = document.getElementById('book-btn');
   btn.disabled = true; btn.textContent = '預約中…';
   try {
     const extras = [...document.querySelectorAll('#extras-row .chk.on')].map(c => c.textContent).filter(x => x !== '其他');
     const extrasOther = document.getElementById('extras-other').value.trim();
-    await api('book', { therapist: selSlot.therapist, start: selSlot.start, sessions: selSlot.sessions, extras, extrasOther });
+    await api('book', { therapist: selSlot.therapist, start: selSlot.start, sessions: selSlot.sessions, extras, extrasOther, noticeAgreedAt: noticeAgreedAt() || new Date().toISOString() });
     selSlot = null;
     document.getElementById('book-cta').style.display = 'none';
     alertOk('已收到您的預約申請，確認後將另行通知您 🙏');
