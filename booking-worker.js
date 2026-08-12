@@ -53,7 +53,8 @@ export default {
       // 後台（調理師）專用：以共享密鑰授權，負責推播
       if (action === 'push') {
         requireSecret(body, env);
-        await linePush(env, body.lineUserId, body.message);
+        if (body.card) await linePushCard(env, body.lineUserId, body.card, body.message);
+        else await linePush(env, body.lineUserId, body.message);
         return cors(env, json({ ok: true }));
       }
 
@@ -85,7 +86,7 @@ export default {
         case 'selfRegister':  return cors(env, json(await handleSelfRegister(env, userId, body.profile || {})));
         case 'requestHelp':   return cors(env, json(await handleRequestHelp(env, userId, body.profile || {})));
         case 'availability':  return cors(env, json(await handleAvailability(env, userId, body.therapist, body.fromDate, body.days, body.sessions)));
-        case 'book':          return cors(env, json(await handleBook(env, userId, body.therapist, body.start, body.sessions, body.extras, body.extrasOther)));
+        case 'book':          return cors(env, json(await handleBook(env, userId, body.therapist, body.start, body.sessions, body.extras, body.extrasOther, body.noticeAgreedAt)));
         case 'myBookings':    return cors(env, json(await handleMyBookings(env, userId)));
         case 'cancelBooking': return cors(env, json(await handleCancel(env, userId, body.bookingId)));
         default:              return cors(env, json({ error: 'unknown action' }, 400));
@@ -260,7 +261,7 @@ async function handleAvailability(env, userId, therapist, fromDate, days, sessio
 
 // 預約（原子鎖位）：doc id = {therapist}_{ISO} 已存在則失敗 ＝ 已被約
 // 狀態機：送出＝pending（待確認、時段即時鎖定），管理員核准後才 confirmed。
-async function handleBook(env, userId, therapist, startIso, sessionsRaw, extrasRaw, extrasOther) {
+async function handleBook(env, userId, therapist, startIso, sessionsRaw, extrasRaw, extrasOther, noticeAgreedAt) {
   if (!therapist || !startIso) throw httpErr(400, '資料不完整');
   const client = await findClientByLineUser(env, userId);
   if (!client) throw httpErr(403, '尚未綁定客戶資料');
@@ -309,6 +310,12 @@ async function handleBook(env, userId, therapist, startIso, sessionsRaw, extrasR
       { lastExtras: { arrayValue: { values: extras.map(strVal) } }, lastExtrasOther: strVal(extraOther) },
       ['lastExtras', 'lastExtrasOther']);
   } catch (e) {}
+
+  // 首次同意「預約須知」的時間記到客戶檔（已有紀錄不覆寫；失敗不影響預約）
+  const agreedAt = String(noticeAgreedAt || '').slice(0, 40);
+  if (agreedAt && !getStr(client.fields.noticeAgreedAt)) {
+    try { await patchDoc(env, `clients/${client.id}`, { noticeAgreedAt: strVal(agreedAt) }, ['noticeAgreedAt']); } catch (e) {}
+  }
 
   // 在「鈞&萱」日曆建【待確認】事件（失敗不影響預約成立，只是日曆少一筆）
   try {
@@ -537,6 +544,55 @@ async function linePush(env, to, message) {
     body: JSON.stringify({ to, messages: [{ type: 'text', text: String(message).slice(0, 4900) }] }),
   });
   if (!res.ok) throw httpErr(502, 'LINE 推播失敗：' + (await res.text()).slice(0, 200));
+}
+
+// 發 Flex 卡片通知。card 是後台傳來的簡化結構，組卡失敗或 LINE 拒收時退回文字訊息，通知不能斷。
+async function linePushCard(env, to, card, fallbackText) {
+  if (!to) throw httpErr(400, '推播缺少對象');
+  let bubble = null;
+  try { bubble = buildCardBubble(card); } catch (e) {}
+  if (!bubble) return linePush(env, to, fallbackText || '您有一則新通知');
+  const alt = String(fallbackText || card.title || '通知').slice(0, 390);
+  const res = await fetch('https://api.line.me/v2/bot/message/push', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${env.LINE_CHANNEL_ACCESS_TOKEN}`,
+    },
+    body: JSON.stringify({ to, messages: [{ type: 'flex', altText: alt, contents: bubble }] }),
+  });
+  if (!res.ok) await linePush(env, to, fallbackText || '您有一則新通知');
+}
+
+// card 結構：{ title, color, name, rows:[[標籤,值],…], note, buttons:[{label,uri,primary}] }
+function buildCardBubble(card) {
+  const color = /^#[0-9a-fA-F]{6}$/.test(card.color || '') ? card.color : '#2d7d6f';
+  const txt = v => String(v == null ? '' : v).slice(0, 300);
+  const contents = [{ type: 'text', text: txt(card.title) || '通知', color, size: 'sm', weight: 'bold' }];
+  if (card.name) contents.push({ type: 'text', text: txt(card.name), size: 'xl', weight: 'bold' });
+  const rows = (Array.isArray(card.rows) ? card.rows : [])
+    .filter(r => Array.isArray(r) && r[0] && r[1])
+    .slice(0, 10)
+    .map(r => ({
+      type: 'box', layout: 'horizontal', spacing: 'sm',
+      contents: [
+        { type: 'text', text: txt(r[0]), color: '#9c8f80', size: 'sm', flex: 2 },
+        { type: 'text', text: txt(r[1]), size: 'sm', flex: 5, wrap: true, align: 'end' },
+      ],
+    }));
+  if (rows.length) contents.push({ type: 'separator' }, { type: 'box', layout: 'vertical', spacing: 'sm', contents: rows });
+  if (card.note) contents.push({ type: 'separator' }, { type: 'text', text: txt(card.note), size: 'xs', color: '#9c8f80', wrap: true });
+  const bubble = { type: 'bubble', body: { type: 'box', layout: 'vertical', spacing: 'md', contents } };
+  const btns = (Array.isArray(card.buttons) ? card.buttons : [])
+    .filter(b => b && b.label && /^https:\/\//.test(String(b.uri || '')))
+    .slice(0, 3)
+    .map(b => ({
+      type: 'button', height: 'sm', style: b.primary ? 'primary' : 'link',
+      ...(b.primary ? { color } : {}),
+      action: { type: 'uri', label: String(b.label).slice(0, 20), uri: String(b.uri).slice(0, 1000) },
+    }));
+  if (btns.length) bubble.footer = { type: 'box', layout: 'vertical', spacing: 'sm', contents: btns };
+  return bubble;
 }
 
 // 推播兩位管理員（multicast，一次計 1 則/人）。

@@ -679,6 +679,17 @@ async function pushLine(lineUserId, message) {
   if (!res.ok) { const t = await res.text().catch(()=>'' ); throw new Error('推播失敗：' + t.slice(0,150)); }
   return res.json();
 }
+// 發 LINE Flex 卡片通知（Worker 未更新或組卡失敗時，自動退回發 fallbackText 文字）
+async function pushCard(lineUserId, card, fallbackText) {
+  if (!lineUserId) return { skipped: true };
+  if (!THERAPIST_SHARED_SECRET) throw new Error('推播密鑰尚未載入，請重新登入後台再試');
+  const res = await fetch(WORKER_URL, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'push', secret: THERAPIST_SHARED_SECRET, lineUserId, message: fallbackText, card }),
+  });
+  if (!res.ok) { const t = await res.text().catch(()=>'' ); throw new Error('推播失敗：' + t.slice(0,150)); }
+  return res.json();
+}
 // 透過 Worker 同步 Google 日曆（op: 'confirm' 上色去前綴 / 'remove' 刪事件）
 async function syncCalendar(op, bookingId) {
   if (!THERAPIST_SHARED_SECRET) return { skipped: true };
@@ -1854,7 +1865,16 @@ window.completeDeduct = async () => {
     let tail;
     if (c.lineUserId) {
       try {
-        await pushLine(c.lineUserId, `親愛的 ${c.name} 您好 🌿\n本次調理已完成，已扣除 1 次。\n方案「${r.label}」剩餘 ${r.remaining} 次${r.expiry ? `，效期至 ${fmt(r.expiry)}` : ''}。\n感謝您的信任，期待下次為您服務！`);
+        await pushCard(c.lineUserId, {
+          title: '調理完成・已扣 1 次',
+          name: c.name,
+          rows: [
+            ['方案', r.label],
+            ['剩餘次數', `${r.remaining} 次`],
+            ...(r.expiry ? [['效期至', fmt(r.expiry)]] : []),
+          ],
+          note: '感謝您的信任，期待下次為您服務 🌿',
+        }, `親愛的 ${c.name} 您好 🌿\n本次調理已完成，已扣除 1 次。\n方案「${r.label}」剩餘 ${r.remaining} 次${r.expiry ? `，效期至 ${fmt(r.expiry)}` : ''}。\n感謝您的信任，期待下次為您服務！`);
         tail = '，並已通知客戶';
       } catch (e) { tail = '（但推播失敗：' + e.message + '）'; }
     } else { tail = '（客戶尚未綁定 LINE，未發送通知）'; }
@@ -1935,7 +1955,21 @@ window.approveBooking = async (id) => {
     b.status = 'confirmed';
     try { await syncCalendar('confirm', id); } catch (e) {}
     if (b.lineUserId) {
-      try { await pushLine(b.lineUserId, `親愛的 ${b.clientName||''} 您好 🌿\n您的預約已確認！\n\n📅 時間：${fmtDT(b.start)}\n💆 調理師：${b.therapist==='glan'?'神藏':'神庭'}\n⏱ 節數：${b.sessions||1} 節（${(b.sessions||1)*50} 分鐘）\n\n📍 地點：${CLINIC_ADDR}\n🗺 導航：${CLINIC_MAP}\n\n🌿 小提醒\n・提前 5 分鐘到，讓您從容放鬆\n・穿寬鬆、好活動的衣物\n・別太飽或太餓來喔\n・臨時想改期，先私訊我們就好\n\n📅 加入行事曆：\n${icsLink(b)}\n\n如需取消或改期，可至「我的預約」操作，或直接訊息我們。期待見到您！`); } catch (e) {}
+      try { await pushCard(b.lineUserId, {
+        title: '預約已確認 ✅',
+        name: b.clientName || '',
+        rows: [
+          ['時間', fmtDT(b.start)],
+          ['調理師', b.therapist==='glan'?'神藏':'神庭'],
+          ['節數', `${b.sessions||1} 節（${(b.sessions||1)*50} 分鐘）`],
+          ['地點', CLINIC_ADDR],
+        ],
+        note: '🌿 提前 5 分鐘到、穿寬鬆好活動的衣物、別太飽或太餓來喔。如需取消或改期，可至「我的預約」操作，或直接訊息我們。',
+        buttons: [
+          { label: '📅 加入行事曆', uri: icsLink(b), primary: true },
+          { label: '🗺 開啟地圖導航', uri: CLINIC_MAP },
+        ],
+      }, `親愛的 ${b.clientName||''} 您好 🌿\n您的預約已確認！\n\n📅 時間：${fmtDT(b.start)}\n💆 調理師：${b.therapist==='glan'?'神藏':'神庭'}\n⏱ 節數：${b.sessions||1} 節（${(b.sessions||1)*50} 分鐘）\n\n📍 地點：${CLINIC_ADDR}\n🗺 導航：${CLINIC_MAP}\n\n📅 加入行事曆：\n${icsLink(b)}\n\n如需取消或改期，可至「我的預約」操作，或直接訊息我們。期待見到您！`); } catch (e) {}
     }
   } finally { setSyncing(false); }
   renderBookingsList();
@@ -1952,7 +1986,16 @@ window.declineBooking = async (id) => {
     await setDoc(doc(db,'bookings', id + '~dx' + Date.now()), { ...data, status: 'declined', declinedAt: new Date().toISOString() });
     await deleteDoc(doc(db,'bookings', id));
     if (b.lineUserId) {
-      try { await pushLine(b.lineUserId, `您好，很抱歉 🙏\n您預約的 ${fmtDT(b.start)} 時段，調理師暫時無法安排，此預約未成立。\n造成不便敬請見諒，歡迎重新挑選其他時段預約。`); } catch (e) {}
+      try { await pushCard(b.lineUserId, {
+        title: '預約未成立 🙏',
+        color: '#b3554d',
+        rows: [
+          ['時段', fmtDT(b.start)],
+          ['調理師', b.therapist==='glan'?'神藏':'神庭'],
+        ],
+        note: '很抱歉，調理師這個時段暫時無法安排，造成不便敬請見諒。歡迎重新挑選其他時段預約。',
+        buttons: [ { label: '重新預約', uri: `https://liff.line.me/${LIFF_ID}`, primary: true } ],
+      }, `您好，很抱歉 🙏\n您預約的 ${fmtDT(b.start)} 時段，調理師暫時無法安排，此預約未成立。\n造成不便敬請見諒，歡迎重新挑選其他時段預約。`); } catch (e) {}
     }
     b.status = 'declined';
   } finally { setSyncing(false); }
@@ -1971,7 +2014,16 @@ window.completeBooking = async (id) => {
     b.status = 'completed';
     let tail;
     if (c.lineUserId) {
-      try { await pushLine(c.lineUserId, `親愛的 ${c.name} 您好 🌿\n本次調理已完成，已扣除 1 次。\n方案「${r.label}」剩餘 ${r.remaining} 次${r.expiry ? `，效期至 ${fmt(r.expiry)}` : ''}。\n期待下次為您服務！`); tail = '，並已通知客戶'; }
+      try { await pushCard(c.lineUserId, {
+          title: '調理完成・已扣 1 次',
+          name: c.name,
+          rows: [
+            ['方案', r.label],
+            ['剩餘次數', `${r.remaining} 次`],
+            ...(r.expiry ? [['效期至', fmt(r.expiry)]] : []),
+          ],
+          note: '感謝您的信任，期待下次為您服務 🌿',
+        }, `親愛的 ${c.name} 您好 🌿\n本次調理已完成，已扣除 1 次。\n方案「${r.label}」剩餘 ${r.remaining} 次${r.expiry ? `，效期至 ${fmt(r.expiry)}` : ''}。\n期待下次為您服務！`); tail = '，並已通知客戶'; }
       catch (e) { tail = '（推播失敗：' + e.message + '）'; }
     } else { tail = '（客戶未綁定 LINE，未通知）'; }
     alert(`已扣 1 次，剩餘 ${r.remaining} 次${tail}`);
