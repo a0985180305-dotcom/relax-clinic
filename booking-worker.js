@@ -9,7 +9,7 @@
  *
  * 部署：Cloudflare Workers（免費方案足夠）。建議子網域如
  *   booking-api.a0985180305.workers.dev
- * 與現有 ai-proxy 分開，互不影響。
+ * AI 專家回饋也走這裡（action: aiFeedback），舊的 ai-proxy 不再使用。
  *
  * 需在 Worker 設定以下「環境變數 / Secret」（見檔尾 SETUP 註解）：
  *   FIREBASE_PROJECT_ID          = "relax-clinic"
@@ -18,6 +18,7 @@
  *   LINE_CHANNEL_ID              = LINE Login / Messaging channel id（驗證 id token 用）
  *   LINE_CHANNEL_ACCESS_TOKEN    = Messaging API channel access token（推播用）
  *   THERAPIST_SHARED_SECRET      = 後台 index.html 呼叫推播時的共享密鑰
+ *   ANTHROPIC_API_KEY            = Claude API 金鑰（AI 專家回饋用）
  *   ALLOWED_ORIGIN               = LIFF 頁所在網域（CORS），如 https://xxx.pages.dev
  *
  * 方案設定（次數與效期月數）集中在 PLAN_CONFIG，可自行調整。
@@ -32,7 +33,13 @@ const PLAN_CONFIG = {
 
 const SESSION_MINUTES = 50;
 const BUFFER_MINUTES = 20;  // 任一預約與前後既有預約固定間隔（需求書 §1）
+const MAX_DAYS_AHEAD = 31;  // 線上最遠可約天數（客戶頁目前顯示 14 天）
 const THERAPIST_NAME = { glan: '神藏', xuan: '神庭' }; // 對客戶顯示用代號（鈞=神藏、萱=神庭）
+const isTherapist = t => typeof t === 'string' && Object.hasOwn(THERAPIST_NAME, t);
+// AI 專家回饋設定（沿用原本後台使用的模型與長度）
+const AI_MODEL = 'claude-haiku-4-5-20251001';
+const AI_MAX_TOKENS = 5000;
+const AI_MAX_CHARS = 150000;
 // Google 日曆顏色 id：神藏＝薰衣草(1)、神庭＝藍莓(9)。待確認階段不上色（南瓜黃擱置）。
 const CAL_COLOR = { glan: '1', xuan: '9' };
 
@@ -74,6 +81,12 @@ export default {
       if (action === 'bEvent') {
         requireSecret(body, env);
         return cors(env, json(await handleBEvent(env, body.op, body)));
+      }
+
+      // 後台專用：AI 專家回饋（取代原本沒有上鎖的 ai-proxy）
+      if (action === 'aiFeedback') {
+        requireSecret(body, env);
+        return cors(env, json(await handleAiFeedback(env, body.prompt)));
       }
 
       // 以下皆客戶端：需 LINE 身分
@@ -123,6 +136,7 @@ async function handleBindByPhone(env, userId, phone, name) {
   if (already) return { bound: true, name: getStr(already.fields.name) };
 
   const norm = normPhone(phone);
+  if (norm.length < 8) throw httpErr(400, '請輸入完整電話號碼');
   const matches = await runQuery(env, 'clients', [
     fieldFilter('contact', 'EQUAL', strVal(phone)),
   ]).catch(() => []);
@@ -141,7 +155,7 @@ async function handleBindByPhone(env, userId, phone, name) {
 
 // 用調理師發的一次性連結 bindToken 綁定
 async function handleBindByToken(env, userId, token) {
-  if (!token) throw httpErr(400, '連結無效');
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(String(token || ''))) throw httpErr(400, '連結無效');
   const t = await getDoc(env, `bindTokens/${token}`).catch(() => null);
   if (!t) throw httpErr(404, '連結不存在或已失效');
   if (getBool(t.fields.used)) throw httpErr(409, '此連結已被使用');
@@ -214,39 +228,34 @@ async function handleRequestHelp(env, userId, p) {
 
 // 某調理師未來 N 天的可約時段（依節數過濾：塞得下整段＋前後緩衝才顯示）
 async function handleAvailability(env, userId, therapist, fromDate, days, sessionsRaw) {
-  if (!therapist) throw httpErr(400, '請選擇調理師');
-  days = Math.min(Math.max(parseInt(days || 14, 10), 1), 60);
+  if (!isTherapist(therapist)) throw httpErr(400, '請選擇調理師');
+  days = Math.min(Math.max(parseInt(days || 14, 10) || 14, 1), MAX_DAYS_AHEAD);
   const sessions = Math.min(Math.max(parseInt(sessionsRaw || 1, 10) || 1, 1), 2); // Phase 1 支援 1–2 節
   const dur = sessions * SESSION_MINUTES;
   const start = fromDate ? new Date(fromDate + 'T00:00:00+08:00') : startOfTodayTW();
+  if (isNaN(start)) throw httpErr(400, '日期無效');
 
-  const template = await getDoc(env, `scheduleTemplate/${therapist}`).catch(() => null);
-  const weekly = template ? parseWeekly(template.fields) : {};
-
-  // 只撈「今日 00:00（台灣）以後」的預約參與衝突判定，省讀取。
-  // 需 Firestore 複合索引：bookings 的 therapist(升冪)＋start(升冪)。
+  // 任何一項讀不到就整個停下來回報錯誤，絕不把「讀不到」當成「有空」。
   const todayIso = startOfTodayTW().toISOString();
-  const booked = await runQuery(env, 'bookings', [
-    fieldFilter('therapist', 'EQUAL', strVal(therapist)),
-    fieldFilter('start', 'GREATER_THAN_OR_EQUAL', strVal(todayIso)),
-  ]).catch(() => []);
-  const busy = buildBusy(booked);
+  const { weekly, booked, calBusy } = await mustLoad(async () => {
+    const weekly = await loadWeekly(env, therapist);
+    // 只撈「今日 00:00（台灣）以後」的預約參與衝突判定，省讀取。
+    // 需 Firestore 複合索引：bookings 的 therapist(升冪)＋start(升冪)。
+    const booked = await runQuery(env, 'bookings', [
+      fieldFilter('therapist', 'EQUAL', strVal(therapist)),
+      fieldFilter('start', 'GREATER_THAN_OR_EQUAL', strVal(todayIso)),
+    ]);
+    const calBusy = await calendarBusy(env, therapist, start.getTime(), start.getTime() + days * 86400000);
+    return { weekly, booked, calBusy };
+  });
+  const busy = buildBusy(booked).concat(calBusy);
 
   const result = [];
   for (let d = 0; d < days; d++) {
     const day = new Date(start.getTime() + d * 86400000);
     const dateStr = twDateStr(day);
     const dow = twDow(day); // 0=Sun..6=Sat
-    const override = await getDoc(env, `scheduleOverride/${therapist}_${dateStr}`).catch(() => null);
-    // 單日覆寫：存在 slots 欄位時，當日可約時段＝slots（絕對指定；空陣列＝當日休診）。
-    // 否則沿用每週固定班表。
-    let times;
-    if (override && getArr(override.fields.slots) !== null) {
-      times = getArr(override.fields.slots).map(getStr).filter(Boolean);
-    } else {
-      times = (weekly[dow] || []).slice();
-    }
-    times = [...new Set(times)].sort();
+    const times = await mustLoad(() => dayTimes(env, therapist, dateStr, weekly));
     // 隱私：塞不下（撞既有預約±20分、跨午休、超過21:00）、已過期、
     // 或已過線上預約截止（隔日時段每天21:00關）的時段直接不送出，
     // 客戶端看不到、也推不出店內的預約狀況。
@@ -263,10 +272,13 @@ async function handleAvailability(env, userId, therapist, fromDate, days, sessio
 // 狀態機：送出＝pending（待確認、時段即時鎖定），管理員核准後才 confirmed。
 async function handleBook(env, userId, therapist, startIso, sessionsRaw, extrasRaw, extrasOther, noticeAgreedAt) {
   if (!therapist || !startIso) throw httpErr(400, '資料不完整');
+  if (!isTherapist(therapist)) throw httpErr(400, '請選擇調理師');
   const client = await findClientByLineUser(env, userId);
   if (!client) throw httpErr(403, '尚未綁定客戶資料');
   const start = new Date(startIso);
-  if (isNaN(start) || start <= new Date()) throw httpErr(400, '時段無效或已過期');
+  // 只接受標準格式（系統自己產生的時段一定符合），擋掉夾帶其他文字的時間
+  if (isNaN(start) || start.toISOString() !== startIso || start <= new Date()) throw httpErr(400, '時段無效或已過期');
+  if (start.getTime() >= startOfTodayTW().getTime() + MAX_DAYS_AHEAD * 86400000) throw httpErr(400, '這個日期還沒開放預約');
   if (bookingClosed(startIso)) throw httpErr(400, '這個時段的線上預約已截止（每天 21:00 起關閉隔日時段），請直接聯繫調理師');
   const sessions = Math.min(Math.max(parseInt(sessionsRaw || 1, 10) || 1, 1), 2); // Phase 1 支援 1–2 節
   const extras = Array.isArray(extrasRaw) ? extrasRaw.map(x => String(x)).filter(Boolean).slice(0, 20) : [];
@@ -274,11 +286,17 @@ async function handleBook(env, userId, therapist, startIso, sessionsRaw, extrasR
   const extrasText = [...extras, extraOther ? `其他：${extraOther}` : ''].filter(Boolean).join('、');
 
   // 送出當下重新驗證：整段（含前後 20 分緩衝）塞得下、不跨午休、不超過 21:00。
-  // 防止客戶停在舊畫面點選早已不符的時段。
-  const rows = await runQuery(env, 'bookings', [
-    fieldFilter('therapist', 'EQUAL', strVal(therapist)),
-  ]).catch(() => []);
-  if (!fitsRules(start.getTime(), sessions * SESSION_MINUTES, buildBusy(rows))) {
+  // 防止客戶停在舊畫面點選早已不符的時段。同時確認：班表上真的有開這個時間、日曆上沒有手動行程。
+  // 讀不到資料就不受理（不把「讀不到」當成「有空」）。
+  const { rows, calBusy, times } = await mustLoad(async () => ({
+    rows: await runQuery(env, 'bookings', [fieldFilter('therapist', 'EQUAL', strVal(therapist))]),
+    calBusy: await calendarBusy(env, therapist, start.getTime(), start.getTime() + sessions * SESSION_MINUTES * 60000),
+    times: await dayTimes(env, therapist, twDateStr(start), await loadWeekly(env, therapist)),
+  }));
+  if (!times.some(hhmm => twSlotIso(twDateStr(start), hhmm) === startIso)) {
+    throw httpErr(409, '這個時段目前沒有開放，請重新選擇');
+  }
+  if (!fitsRules(start.getTime(), sessions * SESSION_MINUTES, buildBusy(rows).concat(calBusy))) {
     throw httpErr(409, '這個時段剛剛被預約走了，或無法容納所選節數，請重新選擇');
   }
 
@@ -406,6 +424,28 @@ async function handleAdminCalendar(env, op, bookingId) {
   throw httpErr(400, '未知的日曆操作');
 }
 
+// 後台專用：向 Claude 取得 AI 回饋。模型與長度上限固定在這裡，呼叫端只能給文字，避免被拿去做別的用途。
+async function handleAiFeedback(env, prompt) {
+  if (!env.ANTHROPIC_API_KEY) throw httpErr(500, '尚未設定 AI 金鑰（ANTHROPIC_API_KEY）');
+  const text = String(prompt || '').trim();
+  if (!text) throw httpErr(400, '沒有要分析的內容');
+  if (text.length > AI_MAX_CHARS) throw httpErr(400, '紀錄內容太長，無法分析');
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({ model: AI_MODEL, max_tokens: AI_MAX_TOKENS, messages: [{ role: 'user', content: text }] }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw httpErr(502, 'AI 服務回應錯誤：' + String((data.error && data.error.message) || res.status).slice(0, 200));
+  const out = (data.content || []).filter(b => b.type === 'text').map(b => b.text).join('');
+  if (!out) throw httpErr(502, 'AI 沒有回傳內容，請稍後再試');
+  return { text: out };
+}
+
 // 後台專用：在 B 場地行事曆新增／修改／刪除單筆事件（後台排班面板用）
 async function handleBEvent(env, op, p) {
   const calId = env.GOOGLE_CALENDAR_ID_B;
@@ -475,7 +515,7 @@ function activePackages(packagesField) {
       remaining: Math.max(total - used, 0),
       purchaseDate: getStr(p.purchaseDate),
       expiryDate: expiry,
-      expired: expiry ? new Date(expiry) < now : false,
+      expired: expiryEndMs(expiry) < now.getTime(),   // 到期日當天整天有效，隔天才算過期
     };
   }).filter(p => p.remaining > 0 && !p.expired);
 }
@@ -509,7 +549,60 @@ function fitsRules(startMs, durMin, busy) {
   return true;
 }
 
+// ───────────────────────────── 工具：Google 日曆行程 → 佔用區間 ─────────────────────────────
+// 判斷一筆日曆行程屬於哪位調理師：
+//  - 系統自己建的：看說明欄的「調理師：」
+//  - 手動寫的：標題含「神藏／神庭」，或以「鈞／萱」開頭（例「神藏：婉玲」「鈞&萱」）
+//  - 看不出來的：兩位都算有事（寧可少開，也不要撞期）
+function eventTherapists(ev) {
+  const both = ['glan', 'xuan'];
+  const desc = String(ev.description || '');
+  const sys = desc.startsWith('系統線上預約') ? desc.match(/調理師：(神藏|神庭)/) : null;
+  if (sys) return [sys[1] === '神藏' ? 'glan' : 'xuan'];
+  const t = String(ev.summary || '').replace(/^\s*【[^】]*】\s*/, '');
+  let g = t.includes('神藏'), x = t.includes('神庭');
+  if (!g && !x) {
+    const m = t.match(/^\s*(鈞|萱)\s*(?:[&＆+＋、,，\/和與]\s*(鈞|萱)\s*)?(?=[：:\-－—_\s]|休|$)/);
+    if (m) { g = m[1] === '鈞' || m[2] === '鈞'; x = m[1] === '萱' || m[2] === '萱'; }
+  }
+  return g === x ? both : [g ? 'glan' : 'xuan'];
+}
+// 一筆日曆行程佔用的 [start, end)；不佔用回 null。
+//  - 有時間的行程：除非在日曆上標成「有空」，否則都算佔用
+//  - 整天的行程：日曆預設標「有空」，所以標題有休假字樣也算佔用；單純備忘（如「繳房租」）不擋
+function eventInterval(ev) {
+  if (!ev || ev.status === 'cancelled' || !ev.start || !ev.end) return null;
+  const free = ev.transparency === 'transparent';
+  if (ev.start.dateTime && ev.end.dateTime) {
+    return free ? null : [new Date(ev.start.dateTime).getTime(), new Date(ev.end.dateTime).getTime()];
+  }
+  if (ev.start.date && ev.end.date) {
+    if (free && !/休|請假|不在|出國|不開放|公出/.test(String(ev.summary || ''))) return null;
+    return [new Date(ev.start.date + 'T00:00:00+08:00').getTime(), new Date(ev.end.date + 'T00:00:00+08:00').getTime()];
+  }
+  return null;
+}
+// 某調理師在「鈞&萱」日曆上的佔用區間（未設定日曆 → 空陣列；讀取失敗 → 丟錯，由上層停止開放）
+async function calendarBusy(env, therapist, fromMs, toMs) {
+  if (!env.GOOGLE_CALENDAR_ID) return [];
+  const pad = BUFFER_MINUTES * 60000;
+  const events = await calListRaw(env, env.GOOGLE_CALENDAR_ID, new Date(fromMs - pad).toISOString(), new Date(toMs + pad).toISOString());
+  return events.filter(ev => eventTherapists(ev).includes(therapist)).map(eventInterval).filter(Boolean);
+}
+
 // ───────────────────────────── 工具：班表 ─────────────────────────────
+async function loadWeekly(env, therapist) {
+  const t = await getDocOrNull(env, `scheduleTemplate/${therapist}`);
+  return t ? parseWeekly(t.fields) : {};
+}
+// 某一天班表上開放的開始時間。單日覆寫有 slots 欄位時以它為準（空陣列＝當日休診），否則用每週固定班表。
+async function dayTimes(env, therapist, dateStr, weekly) {
+  const override = await getDocOrNull(env, `scheduleOverride/${therapist}_${dateStr}`);
+  const slots = override ? getArr(override.fields.slots) : null;
+  const times = slots !== null ? slots.map(getStr).filter(Boolean)
+    : (weekly[new Date(dateStr + 'T00:00:00Z').getUTCDay()] || []);
+  return [...new Set(times)].sort();
+}
 // scheduleTemplate/{therapist} 文件欄位：mon,tue,...sun 各是字串陣列 ["10:00","11:00",...]
 function parseWeekly(fields) {
   const map = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
@@ -650,7 +743,28 @@ async function findClientByPhone(env, phone) {
   return all.find(c => normPhone(getStr(c.fields.contact)).includes(norm)) || null;
 }
 
+// 文件不存在回 null；其他讀取失敗照樣丟錯（不可當成「沒有資料」）
+async function getDocOrNull(env, path) {
+  try { return await getDoc(env, path); }
+  catch (e) { if (e.status === 404) return null; throw e; }
+}
+// 可約時段相關的讀取：失敗時給客人看得懂的訊息
+async function mustLoad(fn) {
+  try { return await fn(); }
+  catch (e) {
+    console.error('load failed:', String(e.message || e).slice(0, 300));
+    throw httpErr(503, '系統暫時讀不到預約資料，請稍後再試，或直接聯繫調理師');
+  }
+}
+// 路徑只能是「集合/文件編號」，防止用 ../ 之類的編號繞去讀寫別的資料
+function safePath(path) {
+  const id = String(path).split('/');
+  if (id.length !== 2 || !id[0] || !id[1] || /^\.+$/.test(id[1]) || /[?#%\\\s]/.test(id[1])) throw httpErr(400, '編號格式不正確');
+  return path;
+}
+
 async function getDoc(env, path) {
+  safePath(path);
   const token = await googleToken(env);
   const res = await fetch(`${FS_BASE(env)}/${path}`, { headers: { Authorization: `Bearer ${token}` } });
   if (res.status === 404) throw httpErr(404, 'not found');
@@ -734,6 +848,7 @@ async function moveDoc(env, fromPath, toPath, extraFields) {
 }
 
 async function patchDoc(env, path, fields, updateMask) {
+  safePath(path);
   const token = await googleToken(env);
   const mask = updateMask.map(f => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join('&');
   const res = await fetch(`${FS_BASE(env)}/${path}?${mask}`, {
@@ -791,7 +906,7 @@ async function calDelete(env, eventId) {
 }
 
 // 讀某本日曆在時間範圍內的事件（singleEvents 展開週期性事件、依開始時間排序）
-async function calList(env, calendarId, timeMin, timeMax) {
+async function calListRaw(env, calendarId, timeMin, timeMax) {
   if (!calendarId) return [];
   const token = await googleToken(env);
   const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`
@@ -799,8 +914,10 @@ async function calList(env, calendarId, timeMin, timeMax) {
     + `&timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(timeMax)}`;
   const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
   if (!res.ok) throw httpErr(502, 'calendar list: ' + (await res.text()).slice(0, 200));
-  const data = await res.json();
-  return (data.items || []).map(ev => ({
+  return (await res.json()).items || [];
+}
+async function calList(env, calendarId, timeMin, timeMax) {
+  return (await calListRaw(env, calendarId, timeMin, timeMax)).map(ev => ({
     id: ev.id || '',
     recurring: !!ev.recurringEventId,          // 是否為「每週重複」展開出來的單筆
     title: ev.summary || '',
@@ -882,6 +999,11 @@ function twDateTimeStr(d) {
 function twSlotIso(dateStr, hhmm) {
   if (!/^\d{2}:\d{2}$/.test(hhmm)) return '';
   return new Date(`${dateStr}T${hhmm}:00+08:00`).toISOString();
+}
+// 到期日「當天 23:59:59（台灣）」的時間點；沒有到期日＝永不過期
+function expiryEndMs(expiry) {
+  const d = new Date(expiry || '');
+  return isNaN(d) ? Infinity : new Date(twDateStr(d) + 'T23:59:59.999+08:00').getTime();
 }
 // 某預約日「前一日 21:00（台灣）」的時間點 ＝ 當日 00:00 往前 3 小時。
 // 用途：預約截止（每天21:00關隔日）與取消截止共用同一條線。

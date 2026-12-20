@@ -52,6 +52,7 @@ wrangler secret put FIREBASE_PRIVATE_KEY         # 貼 Step1 的 private_key（�
 wrangler secret put LINE_CHANNEL_ID              # 貼 Step3 的 Channel ID
 wrangler secret put LINE_CHANNEL_ACCESS_TOKEN    # 貼 Step3 的 access token
 wrangler secret put THERAPIST_SHARED_SECRET      # 自訂一串亂碼（例如用密碼產生器產 32 字）
+wrangler secret put ANTHROPIC_API_KEY            # Claude Console 產生的 API 金鑰（AI 專家回饋用）
 
 wrangler deploy
 ```

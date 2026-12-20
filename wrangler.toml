@@ -27,3 +27,4 @@ GOOGLE_CALENDAR_ID_B = "b4d64e08f35f5361f7472e8e431ca2ae6430dbb5cb4ecfcac1301cd1
 # wrangler secret put LINE_CHANNEL_ID               # 用來驗證客戶 id token
 # wrangler secret put LINE_CHANNEL_ACCESS_TOKEN     # Messaging API 推播用
 # wrangler secret put THERAPIST_SHARED_SECRET       # 後台呼叫推播的共享密鑰（自訂一串亂碼）
+# wrangler secret put ANTHROPIC_API_KEY             # Claude API 金鑰（AI 專家回饋用）
