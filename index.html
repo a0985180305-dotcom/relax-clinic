@@ -621,7 +621,7 @@ body { font-family: 'Noto Sans TC', sans-serif; background: var(--bg); color: va
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-app.js";
-import { getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, onSnapshot, getDoc, setDoc, getDocs, query, where, orderBy } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-firestore.js";
+import { getFirestore, collection, doc, addDoc, updateDoc, deleteDoc, onSnapshot, getDoc, setDoc, getDocs, query, where, orderBy, runTransaction } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-firestore.js";
 import { getAuth, signInWithEmailAndPassword, signOut, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.14.0/firebase-auth.js";
 
 const firebaseConfig = {
@@ -659,7 +659,15 @@ function calcExpiry(purchaseIso, months) {
   const whole = Math.floor(months);
   d.setMonth(d.getMonth() + whole);
   if (months - whole >= 0.5) d.setDate(d.getDate() + 15);
+  d.setHours(23, 59, 59, 999);   // 到期日「當天整天」都有效
   return d.toISOString();
+}
+// 方案是否已過期：到期日當天整天都算有效，隔天才過期（舊資料存的是購買時刻，這裡一併補正）
+function pkgExpired(p) {
+  if (!p.expiryDate) return false;
+  const d = new Date(p.expiryDate);
+  d.setHours(23, 59, 59, 999);
+  return d < new Date();
 }
 // 登入後從 Firestore（只有登入者讀得到的 config/app）載入推播密鑰，避免寫死在公開原始碼
 async function loadAppConfig() {
@@ -808,9 +816,12 @@ window.addEventListener('popstate', (e) => {
   const state = e.state;
   if (!state) { renderList(); document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active')); document.getElementById('s-list').classList.add('active'); return; }
   if (state.screen === 's-list') { renderList(); document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active')); document.getElementById('s-list').classList.add('active'); }
-  else if (state.screen === 's-profile' && state.clientId) { currentClientId = state.clientId; const c = clients.find(x=>x.id===state.clientId); if(c) { document.getElementById('profile-title').textContent=c.name; const tag=c.therapist==='glan'?'<span class="therapist-tag tag-glan">鈞</span>':c.therapist==='xuan'?'<span class="therapist-tag tag-xuan">萱</span>':''; const avStyle=c.therapist==='glan'?'background:#e8f0ff;color:#3b5bdb;border-color:#b8c8f8':c.therapist==='xuan'?'background:#fce8f3;color:#c2255c;border-color:#f8b8d8':''; document.getElementById('profile-content').innerHTML=`<div class="profile-header"><div class="profile-avatar" style="${avStyle}">${initials(c.name)}</div><div><div class="profile-name">${c.name}${tag}</div><div class="profile-sub">${c.gender||''}${c.age?' · '+c.age+'歲':''}${c.job?' · '+c.job:''}</div></div></div>`; renderSessions(c); } document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active')); document.getElementById('s-profile').classList.add('active'); }
-  else if (state.screen === 's-new-client') { document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active')); document.getElementById('s-new-client').classList.add('active'); }
-  else if (state.screen === 's-new-session') { document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active')); document.getElementById('s-new-session').classList.add('active'); }
+  // 客戶頁：走同一套完整畫面（含禁忌注意、方案）。編輯類畫面的表單可能殘留別的客人，一律退回該客戶的頁面。
+  else if (['s-profile','s-edit-client','s-edit-session','s-new-session'].includes(state.screen)) {
+    if (clients.some(x => x.id === state.clientId)) showProfile(state.clientId, false);
+    else { renderList(); show('s-list', false); }   // 客戶已被刪除
+  }
+  else if (document.getElementById(state.screen)) show(state.screen, false);
 });
 
 window.goHome = () => { renderList(); show('s-list'); };
@@ -1150,7 +1161,11 @@ function getChips(id) {
 function clearChips(id) {
   document.querySelectorAll('#'+id+' .chip').forEach(c=>c.classList.remove('on'));
 }
-function initials(name) { return name ? name.slice(0,1) : '?'; }
+// 安全：客人自填的文字放進畫面前一律轉成純文字，避免夾帶的程式碼被執行
+function esc(v) { return String(v==null?'':v).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+// 把物件第一層的文字欄位全部轉成純文字（巢狀的陣列/物件維持原樣，由各畫面自行處理）
+function escObj(o) { const r = {...(o||{})}; for (const k in r) if (typeof r[k] === 'string') r[k] = esc(r[k]); return r; }
+function initials(name) { return name ? esc(name.slice(0,1)) : '?'; }
 function fmt(iso) {
   const d = new Date(iso);
   return d.getFullYear()+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+String(d.getDate()).padStart(2,'0');
@@ -1182,14 +1197,15 @@ function renderList() {
     el.innerHTML = '<div class="empty-state"><div class="icon">🌿</div><p>尚無客戶紀錄</p></div>';
     return;
   }
-  el.innerHTML = filtered.map(c => {
+  el.innerHTML = filtered.map(raw => {
+    const c = escObj(raw);
     const cnt = c.sessions ? c.sessions.length : 0;
     const last = cnt ? '最近：'+fmt(c.sessions[cnt-1].date) : '尚無調理紀錄';
     const tag = c.therapist === 'glan' ? '<span class="therapist-tag tag-glan">鈞</span>' : c.therapist === 'xuan' ? '<span class="therapist-tag tag-xuan">萱</span>' : '';
     const srTag = c.source === '自助待確認' ? '<span class="therapist-tag" style="background:#fff3cd;color:#8a6d1a;border-color:#f0d98a">待確認</span>' : '';
     const avClass = c.therapist === 'glan' ? 'avatar glan' : c.therapist === 'xuan' ? 'avatar xuan' : 'avatar';
     return `<div class="client-card" onclick="showProfile('${c.id}')">
-      <div class="${avClass}">${initials(c.name)}</div>
+      <div class="${avClass}">${initials(raw.name)}</div>
       <div class="client-info">
         <div class="client-name">${c.name}${tag}${srTag}</div>
         <div class="client-meta">${c.age?c.age+'歲　':''}共 ${cnt} 次　${last}</div>
@@ -1289,17 +1305,18 @@ window.doConfirmClient = async () => {
   showProfile(currentClientId);
 };
 
-window.showProfile = (id) => {
+window.showProfile = (id, pushState=true) => {
+  const raw = clients.find(x=>x.id===id);
+  if (!raw) return;
   currentClientId = id;
-  const c = clients.find(x=>x.id===id);
-  if (!c) return;
+  const c = escObj(raw);
   // 自助建檔待確認的客戶才顯示「✓ 確認」鈕
   document.getElementById('btn-confirm').style.display = (c.source==='自助待確認') ? '' : 'none';
-  document.getElementById('profile-title').textContent = c.name;
+  document.getElementById('profile-title').textContent = raw.name;
   const tag = c.therapist==='glan'?'<span class="therapist-tag tag-glan">鈞</span>':c.therapist==='xuan'?'<span class="therapist-tag tag-xuan">萱</span>':'';
   const avStyle = c.therapist==='glan'?'background:#e8f0ff;color:#3b5bdb;border-color:#b8c8f8':c.therapist==='xuan'?'background:#fce8f3;color:#c2255c;border-color:#f8b8d8':'';
   let html = `<div class="profile-header">
-    <div class="profile-avatar" style="${avStyle}">${initials(c.name)}</div>
+    <div class="profile-avatar" style="${avStyle}">${initials(raw.name)}</div>
     <div><div class="profile-name">${c.name}${tag}${c.source==='自助待確認'?'<span class="therapist-tag" style="background:#fff3cd;color:#8a6d1a;border-color:#f0d98a">待確認</span>':''}</div>
     <div class="profile-sub">${c.gender||''}${c.age?' · '+c.age+'歲':''}${c.job?' · '+c.job:''}</div></div>
   </div><div class="divider"></div>
@@ -1319,9 +1336,9 @@ window.showProfile = (id) => {
   ${c.direction?`<div class="note-block"><div class="note-label">根本調理方向</div><div class="note-text">${c.direction}</div></div>`:''}
   </div><div class="divider"></div>`;
   document.getElementById('profile-content').innerHTML = html;
-  renderPackages(c);
-  renderSessions(c);
-  show('s-profile');
+  renderPackages(raw);
+  renderSessions(raw);
+  show('s-profile', pushState);
 };
 
 function renderSessions(c) {
@@ -1329,7 +1346,9 @@ function renderSessions(c) {
   const sessions = c.sessions || [];
   if (!sessions.length) { el.innerHTML='<div style="text-align:center;padding:30px 0;color:var(--text3);font-size:14px;">尚無調理紀錄，點上方「新增一筆」</div>'; return; }
   function sc(v,max,inv){const r=v/max;return inv?(r>=.7?'s-good':r>=.4?'s-mid':'s-bad'):(r<=.3?'s-good':r<=.6?'s-mid':'s-bad');}
-  el.innerHTML = sessions.slice().reverse().map((s,ri)=>{
+  el.innerHTML = sessions.slice().reverse().map((rawS,ri)=>{
+    const s = escObj(rawS);
+    if (rawS.aiFeedback) s.aiFeedback = escObj(rawS.aiFeedback);
     const i = sessions.length-1-ri;
     const pb = s.pb!==''&&s.pb!==undefined?parseInt(s.pb):null;
     const pa = s.pa!==''&&s.pa!==undefined?parseInt(s.pa):null;
@@ -1586,15 +1605,20 @@ window.testWorker = async () => {
 };
 
 window.regenAiFeedback = async (idx) => {
-  const c = clients.find(x=>x.id===currentClientId);
-  if (!c) return;
-  const sessions = [...(c.sessions||[])];
-  sessions[idx] = { ...sessions[idx], aiFeedback: null };
-  setSyncing(true);
-  try { await updateDoc(doc(db,'clients',currentClientId),{sessions}); } finally { setSyncing(false); }
+  // 舊回饋先留著，等新的產生成功才換掉（避免失敗時兩頭空）
   await getAiFeedback(idx);
 };
 
+// 在最新紀錄裡找出「原本那一筆」：內容完全相同者優先；
+// 內容被編輯過時，筆數沒變少且日期相同才認原位置；都對不上回 -1（寧可不存，也不寫錯筆）。
+function findSessionIdx(latest, s, idx, oldLen) {
+  const key = x => JSON.stringify(Object.keys(x||{}).filter(k => k !== 'aiFeedback').sort().map(k => [k, x[k]]));
+  const k0 = key(s);
+  if (latest[idx] && key(latest[idx]) === k0) return idx;
+  const hits = latest.map((x,i) => key(x) === k0 ? i : -1).filter(i => i >= 0);
+  if (hits.length === 1) return hits[0];
+  return (latest.length >= oldLen && latest[idx] && latest[idx].date === s.date) ? idx : -1;
+}
 window.getAiFeedback = async (idx) => {
   const c = clients.find(x=>x.id===currentClientId);
   if (!c) return;
@@ -1604,7 +1628,8 @@ window.getAiFeedback = async (idx) => {
   const cards = document.querySelectorAll('.session-card');
   const reversedIdx = c.sessions.length - 1 - idx;
   const card = cards[reversedIdx];
-  const btn = card ? card.querySelector('button[onclick*="getAiFeedback"]') : null;
+  const btn = card ? card.querySelector('button[onclick*="getAiFeedback"],button[onclick*="regenAiFeedback"]') : null;
+  const btnText = btn ? btn.textContent : '';
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner" style="width:14px;height:14px;border-width:2px;display:inline-block;vertical-align:middle;margin-right:6px;"></span>AI 分析中…'; }
 
   const allSessions = c.sessions || [];
@@ -1623,7 +1648,7 @@ window.getAiFeedback = async (idx) => {
 ═══════════════════════
 【客戶個人檔案】
 ═══════════════════════
-姓名：${c.name}　性別：${c.gender||'未填'}　年齡：${c.age||'未填'}
+（姓名基於隱私不提供，請以「客戶」稱呼）　性別：${c.gender||'未填'}　年齡：${c.age||'未填'}
 職業：${c.job||'未填'}
 病史／手術史：${c.history||'無'}
 目前用藥：${c.meds||'無'}
@@ -1717,10 +1742,8 @@ ${historyText}
     if (!text) {
       // Show raw response for debugging
       const errMsg = JSON.stringify(data).slice(0, 200);
-      if (btn) { btn.disabled = false; btn.innerHTML = '✨ 取得 AI 專家回饋'; }
-      const c2 = clients.find(x=>x.id===currentClientId);
-      const reversedIdx2 = c2.sessions.length - 1 - idx;
-      const card2 = document.querySelectorAll('.session-card')[reversedIdx2];
+      if (btn) { btn.disabled = false; btn.textContent = btnText; }
+      const card2 = card && card.isConnected ? card : null;
       if (card2) {
         const dbg = document.createElement('div');
         dbg.style.cssText = 'background:#fdf0ee;border:1px solid #f5c0ba;border-radius:6px;padding:10px;margin-top:8px;font-size:12px;color:#c0392b;word-break:break-all;';
@@ -1729,8 +1752,6 @@ ${historyText}
       }
       return;
     }
-
-    console.log('=== AI RAW TEXT ===\n', text);
 
     // Parse 5 sections — robust split-based approach
     let reflection = '', overall = '', review = '', nextDir = '', wellness = '';
@@ -1775,15 +1796,26 @@ ${historyText}
     };
 
     // Save to Firebase
-    const sessions = [...(c.sessions||[])];
-    sessions[idx] = { ...sessions[idx], aiFeedback };
+    // AI 要跑幾十秒，這期間可能已切到別的客人、或改過紀錄。
+    // 所以固定寫回「當初那位客戶」(c.id)，並以資料庫最新內容為底，只補上 AI 回饋這一欄。
     setSyncing(true);
-    try { await updateDoc(doc(db,'clients',currentClientId),{sessions}); } finally { setSyncing(false); }
+    try {
+      const ref = doc(db,'clients',c.id);
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        const latest = snap.exists() ? (snap.data().sessions || []) : [];
+        const at = findSessionIdx(latest, s, idx, allSessions.length);
+        if (at < 0) throw new Error('SESSION_CHANGED');
+        const sessions = latest.slice();
+        sessions[at] = { ...sessions[at], aiFeedback };
+        tx.update(ref, { sessions });
+      });
+    } finally { setSyncing(false); }
 
   } catch(e) {
     console.error(e);
-    if (btn) { btn.disabled = false; btn.innerHTML = '✨ 取得 AI 專家回饋'; }
-    alert('AI 回饋取得失敗，請稍後再試');
+    if (btn) { btn.disabled = false; btn.textContent = btnText; }
+    alert(e.message === 'SESSION_CHANGED' ? '這筆調理紀錄在 AI 分析期間被改過順序或刪除，回饋沒有存入。請重新產生一次。' : 'AI 回饋取得失敗，請稍後再試');
   }
 };
 
@@ -1794,12 +1826,11 @@ function renderPackages(c){
   const el = document.getElementById('profile-packages');
   if (!el) return;
   const pkgs = c.packages || [];
-  const now = new Date();
   const cards = pkgs.length ? pkgs.map(p => {
     const total = p.totalSessions||0, remaining = pkgRemaining(p);
-    const expired = p.expiryDate && new Date(p.expiryDate) < now;
+    const expired = pkgExpired(p);
     const used = remaining<=0;
-    const label = (PLAN_CONFIG[p.type]||{}).label || p.type;
+    const label = (PLAN_CONFIG[p.type]||{}).label || esc(p.type);
     const dim = (expired||used) ? 'opacity:.55;' : '';
     const color = (expired||used) ? 'var(--text3)' : 'var(--teal)';
     return `<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius-sm);margin-bottom:8px;${dim}">
@@ -1835,12 +1866,13 @@ window.addPackage = async (type) => {
   c.packages = pkgs; renderPackages(c);
 };
 
+// 客戶是否還有可扣的有效方案
+function hasUsablePkg(client) { return (client.packages||[]).some(p => pkgRemaining(p) > 0 && !pkgExpired(p)); }
 // 從最早到期、仍有效的方案扣 1 次
 async function deductOne(client) {
   const pkgs = [...(client.packages||[])];
-  const now = new Date();
   const cand = pkgs.map((p,i) => ({p,i}))
-    .filter(x => pkgRemaining(x.p) > 0 && (!x.p.expiryDate || new Date(x.p.expiryDate) >= now))
+    .filter(x => pkgRemaining(x.p) > 0 && !pkgExpired(x.p))
     .sort((a,b) => String(a.p.expiryDate||'').localeCompare(String(b.p.expiryDate||'')));
   if (!cand.length) return { ok: false, msg: '此客戶沒有可扣的有效方案' };
   const idx = cand[0].i;
@@ -1905,8 +1937,9 @@ window.openBookings = async () => {
   const el = document.getElementById('bookings-list');
   el.innerHTML = '<div style="text-align:center;padding:30px;color:var(--text3)">載入中…</div>';
   try {
-    const nowIso = new Date().toISOString();
-    const snap = await getDocs(query(collection(db,'bookings'), where('start','>=',nowIso), orderBy('start','asc')));
+    // 往前多抓 14 天：時間已到、但還沒按「完成」的預約要留在清單上，不能一到時間就消失
+    const fromIso = new Date(Date.now() - 14*86400000).toISOString();
+    const snap = await getDocs(query(collection(db,'bookings'), where('start','>=',fromIso), orderBy('start','asc')));
     bkCache = []; snap.forEach(d => bkCache.push({ id: d.id, ...d.data() }));
     renderBookingsList();
   } catch (e) {
@@ -1921,39 +1954,68 @@ window.setBkFilter = (f) => {
 function renderBookingsList() {
   const el = document.getElementById('bookings-list');
   const byFilter = rows => bkFilter === 'all' ? rows : rows.filter(b => b.therapist === bkFilter);
-  const pend = byFilter(bkCache.filter(b => b.status === 'pending'));
-  const conf = byFilter(bkCache.filter(b => b.status === 'confirmed'));
-  if (!pend.length && !conf.length) { el.innerHTML = '<div style="text-align:center;padding:30px;color:var(--text3)">目前沒有待處理的預約</div>'; return; }
+  const nowIso = new Date().toISOString();
+  const due  = byFilter(bkCache.filter(b => b.start <  nowIso && ['pending','confirmed'].includes(b.status)));
+  const pend = byFilter(bkCache.filter(b => b.start >= nowIso && b.status === 'pending'));
+  const conf = byFilter(bkCache.filter(b => b.start >= nowIso && b.status === 'confirmed'));
+  if (!due.length && !pend.length && !conf.length) { el.innerHTML = '<div style="text-align:center;padding:30px;color:var(--text3)">目前沒有待處理的預約</div>'; return; }
   const card = (b, btns) => {
     const d = new Date(b.start);
     const tcls = b.therapist === 'glan' ? 'tag-glan' : 'tag-xuan';
     const t = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
     return `<div class="client-card" style="cursor:default">
       <div class="client-info">
-        <div class="client-name">${b.clientName||'(未命名)'} <span class="therapist-tag ${tcls}">${THER_NAME[b.therapist]||''}</span></div>
-        <div class="client-meta">${d.getMonth()+1}/${d.getDate()}（${'日一二三四五六'[d.getDay()]}）${t}　${b.sessions||1} 節</div>
+        <div class="client-name">${esc(b.clientName)||'(未命名)'} <span class="therapist-tag ${tcls}">${THER_NAME[b.therapist]||''}</span></div>
+        <div class="client-meta">${d.getMonth()+1}/${d.getDate()}（${'日一二三四五六'[d.getDay()]}）${t}　${parseInt(b.sessions,10)||1} 節</div>
       </div>
       <div style="display:flex;gap:6px;flex-shrink:0">${btns}</div>
     </div>`;
   };
+  // 預約編號放 data-id（不直接拼進 onclick），避免編號夾帶程式碼
+  const btn = (b, fn, label, cls='', style='') =>
+    `<button class="btn btn-sm ${cls}" style="${style}" data-id="${esc(b.id)}" onclick="${fn}(this.dataset.id)">${label}</button>`;
+  const red = 'color:var(--red)';
   el.innerHTML =
-    (pend.length ? `<div class="section-label" style="margin:4px 0 8px">🕐 待核准（${pend.length}）</div>` +
-      pend.map(b => card(b,
-        `<button class="btn btn-primary btn-sm" onclick="approveBooking('${b.id}')">核准</button>
-         <button class="btn btn-sm btn-ghost" style="color:var(--red)" onclick="declineBooking('${b.id}')">拒絕</button>`)).join('') : '') +
+    (due.length ? `<div class="section-label" style="margin:4px 0 8px">⏰ 時間已到，待完成（${due.length}）</div>` +
+      due.map(b => card(b, btn(b,'completeBooking','完成','btn-primary') + btn(b,'settleBooking','已處理','btn-ghost') + btn(b,'noShowBooking','未到','btn-ghost',red))).join('') : '') +
+    (pend.length ? `<div class="section-label" style="margin:14px 0 8px">🕐 待核准（${pend.length}）</div>` +
+      pend.map(b => card(b, btn(b,'approveBooking','核准','btn-primary') + btn(b,'declineBooking','拒絕','btn-ghost',red))).join('') : '') +
     (conf.length ? `<div class="section-label" style="margin:14px 0 8px">✅ 已確認（${conf.length}）</div>` +
-      conf.map(b => card(b,
-        `<button class="btn btn-sm" onclick="completeBooking('${b.id}')">完成扣次</button>
-         <button class="btn btn-sm btn-ghost" style="color:var(--red)" onclick="declineBooking('${b.id}')">拒絕</button>`)).join('') : '');
+      conf.map(b => card(b, btn(b,'completeBooking','完成') + btn(b,'declineBooking','拒絕','btn-ghost',red))).join('') : '');
 }
+// 已在客戶頁扣過點／已另外處理：只把預約結案，不再扣點、不發通知（避免重複扣點）
+window.settleBooking = async (id) => {
+  const b = bkCache.find(x => x.id === id); if (!b) return;
+  if (!confirm(`「${b.clientName||'(未命名)'}」${fmtDT(b.start)} 這次已經扣過點或收過費了嗎？\n按確定只會結案，不會再扣點、也不會通知客人。`)) return;
+  setSyncing(true);
+  try {
+    await updateDoc(doc(db,'bookings',id), { status: 'completed', completedAt: new Date().toISOString(), payType: 'manual' });
+    b.status = 'completed';
+  } catch (e) { alert('結案失敗，請再試一次：' + e.message); }
+  finally { setSyncing(false); }
+  renderBookingsList();
+};
+// 客人沒來：只做記錄，不扣點、不發通知
+window.noShowBooking = async (id) => {
+  const b = bkCache.find(x => x.id === id); if (!b) return;
+  if (!confirm(`把「${b.clientName||'(未命名)'}」${fmtDT(b.start)} 標記為「未到」？\n（不扣點、不會通知客人）`)) return;
+  setSyncing(true);
+  try {
+    await updateDoc(doc(db,'bookings',id), { status: 'noshow', noshowAt: new Date().toISOString() });
+    b.status = 'noshow';
+  } catch (e) { alert('標記失敗，請再試一次：' + e.message); }
+  finally { setSyncing(false); }
+  renderBookingsList();
+};
 window.approveBooking = async (id) => {
   const b = bkCache.find(x => x.id === id); if (!b) return;
-  if (!confirm(`核准「${b.clientName||'(未命名)'}」${fmt(b.start)} 的預約？`)) return;
+  if (!confirm(`核准「${b.clientName||'(未命名)'}」${fmtDT(b.start)} 的預約？`)) return;
+  const fails = [];
   setSyncing(true);
   try {
     await updateDoc(doc(db,'bookings',id), { status: 'confirmed', confirmedAt: new Date().toISOString() });
     b.status = 'confirmed';
-    try { await syncCalendar('confirm', id); } catch (e) {}
+    try { const r = await syncCalendar('confirm', id); if (r.skipped) throw new Error('未同步'); } catch (e) { fails.push('Google 日曆沒有更新，請自行確認日曆。'); }
     if (b.lineUserId) {
       try { await pushCard(b.lineUserId, {
         title: '預約已確認 ✅',
@@ -1969,18 +2031,21 @@ window.approveBooking = async (id) => {
           { label: '📅 加入行事曆', uri: icsLink(b), primary: true },
           { label: '🗺 開啟地圖導航', uri: CLINIC_MAP },
         ],
-      }, `親愛的 ${b.clientName||''} 您好 🌿\n您的預約已確認！\n\n📅 時間：${fmtDT(b.start)}\n💆 調理師：${b.therapist==='glan'?'神藏':'神庭'}\n⏱ 節數：${b.sessions||1} 節（${(b.sessions||1)*50} 分鐘）\n\n📍 地點：${CLINIC_ADDR}\n🗺 導航：${CLINIC_MAP}\n\n📅 加入行事曆：\n${icsLink(b)}\n\n如需取消或改期，可至「我的預約」操作，或直接訊息我們。期待見到您！`); } catch (e) {}
+      }, `親愛的 ${b.clientName||''} 您好 🌿\n您的預約已確認！\n\n📅 時間：${fmtDT(b.start)}\n💆 調理師：${b.therapist==='glan'?'神藏':'神庭'}\n⏱ 節數：${b.sessions||1} 節（${(b.sessions||1)*50} 分鐘）\n\n📍 地點：${CLINIC_ADDR}\n🗺 導航：${CLINIC_MAP}\n\n📅 加入行事曆：\n${icsLink(b)}\n\n如需取消或改期，可至「我的預約」操作，或直接訊息我們。期待見到您！`); } catch (e) { fails.push('LINE 通知沒有送出，請手動告訴客人。（' + e.message + '）'); }
     }
-  } finally { setSyncing(false); }
+  } catch (e) { alert('核准失敗，請再試一次：' + e.message); return; }
+  finally { setSyncing(false); }
   renderBookingsList();
+  if (fails.length) alert('預約已核准，但是：\n\n・' + fails.join('\n・'));
 };
 window.declineBooking = async (id) => {
   const b = bkCache.find(x => x.id === id); if (!b) return;
   if (!confirm('拒絕並取消此預約？將通知客戶並釋出時段。')) return;
+  const fails = [];
   setSyncing(true);
   try {
     // 先刪日曆事件（此時原文件仍在，Worker 讀得到 calendarEventId），再搬移文件
-    try { await syncCalendar('remove', id); } catch (e) {}
+    try { const r = await syncCalendar('remove', id); if (r.skipped === true) throw new Error('未同步'); } catch (e) { fails.push('Google 日曆上的行程沒有刪掉，請自行確認日曆。'); }
     // 搬移文件（換 id）而非原地改狀態：doc id 是時段鎖，搬走後該時段才能重新被預約
     const { id: _omit, ...data } = b;
     await setDoc(doc(db,'bookings', id + '~dx' + Date.now()), { ...data, status: 'declined', declinedAt: new Date().toISOString() });
@@ -1995,22 +2060,38 @@ window.declineBooking = async (id) => {
         ],
         note: '很抱歉，調理師這個時段暫時無法安排，造成不便敬請見諒。歡迎重新挑選其他時段預約。',
         buttons: [ { label: '重新預約', uri: `https://liff.line.me/${LIFF_ID}`, primary: true } ],
-      }, `您好，很抱歉 🙏\n您預約的 ${fmtDT(b.start)} 時段，調理師暫時無法安排，此預約未成立。\n造成不便敬請見諒，歡迎重新挑選其他時段預約。`); } catch (e) {}
+      }, `您好，很抱歉 🙏\n您預約的 ${fmtDT(b.start)} 時段，調理師暫時無法安排，此預約未成立。\n造成不便敬請見諒，歡迎重新挑選其他時段預約。`); } catch (e) { fails.push('LINE 通知沒有送出，請手動告訴客人。（' + e.message + '）'); }
     }
     b.status = 'declined';
-  } finally { setSyncing(false); }
+  } catch (e) { alert('拒絕失敗，請再試一次：' + e.message); return; }
+  finally { setSyncing(false); }
   renderBookingsList();
+  if (fails.length) alert('預約已拒絕，但是：\n\n・' + fails.join('\n・'));
 };
 window.completeBooking = async (id) => {
   const b = bkCache.find(x => x.id === id); if (!b) return;
   const c = clients.find(x => x.id === b.clientId);
   if (!c) { alert('找不到對應的客戶資料，無法扣次'); return; }
+  // 沒有有效方案（單次散客）：標記完成即可，不扣點、不發扣點通知
+  if (!hasUsablePkg(c)) {
+    if (!confirm(`「${c.name}」目前沒有可扣的有效方案。\n要以「單次散客」標記完成嗎？\n（不扣點、不發通知，費用請現場收）`)) return;
+    setSyncing(true);
+    try {
+      await updateDoc(doc(db,'bookings',id), { status: 'completed', completedAt: new Date().toISOString(), payType: 'single' });
+      b.status = 'completed';
+    } catch (e) { alert('標記失敗，請再試一次：' + e.message); }
+    finally { setSyncing(false); }
+    renderBookingsList();
+    return;
+  }
   if (!confirm(`確認「${c.name}」本次調理完成並扣 1 次？`)) return;
   setSyncing(true);
   try {
     const r = await deductOne(c);
     if (!r.ok) { alert(r.msg + '\n（如為單次散客，請另計 1200 元）'); return; }
-    await updateDoc(doc(db,'bookings',id), { status: 'completed', completedAt: new Date().toISOString() });
+    let stateErr = '';
+    try { await updateDoc(doc(db,'bookings',id), { status: 'completed', completedAt: new Date().toISOString() }); }
+    catch (e) { stateErr = '\n\n⚠ 點數已扣，但預約沒有結案。請重新整理後按「已處理」，不要再按一次「完成」。'; }
     b.status = 'completed';
     let tail;
     if (c.lineUserId) {
@@ -2026,8 +2107,9 @@ window.completeBooking = async (id) => {
         }, `親愛的 ${c.name} 您好 🌿\n本次調理已完成，已扣除 1 次。\n方案「${r.label}」剩餘 ${r.remaining} 次${r.expiry ? `，效期至 ${fmt(r.expiry)}` : ''}。\n期待下次為您服務！`); tail = '，並已通知客戶'; }
       catch (e) { tail = '（推播失敗：' + e.message + '）'; }
     } else { tail = '（客戶未綁定 LINE，未通知）'; }
-    alert(`已扣 1 次，剩餘 ${r.remaining} 次${tail}`);
-  } finally { setSyncing(false); }
+    alert(`已扣 1 次，剩餘 ${r.remaining} 次${tail}${stateErr}`);
+  } catch (e) { alert('扣次失敗，請確認網路後再試：' + e.message); }
+  finally { setSyncing(false); }
   renderBookingsList();
 };
 
