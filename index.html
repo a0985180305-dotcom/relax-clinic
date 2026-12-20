@@ -1581,23 +1581,25 @@ window.saveEditSession = async () => {
   try { await updateDoc(doc(db,'clients',currentClientId),{sessions}); } finally { setSyncing(false); }
   showProfile(currentClientId);
 };
+// 透過 Worker 取得 AI 回饋（後台密鑰授權；模型與金鑰都在 Worker 端）
+async function callAi(prompt) {
+  if (!THERAPIST_SHARED_SECRET) throw new Error('設定尚未載入，請重新登入後台再試');
+  const res = await fetch(WORKER_URL, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'aiFeedback', secret: THERAPIST_SHARED_SECRET, prompt }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || '連線失敗');
+  return data.text || '';
+}
 window.testWorker = async () => {
   const el = document.getElementById('ai-test-result');
   el.style.display = 'block';
   el.textContent = '測試中...';
   try {
-    const res = await fetch('https://ai-proxy.a0985180305.workers.dev', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 50,
-        messages: [{ role: 'user', content: '請說「連線成功」三個字' }]
-      })
-    });
-    const data = await res.json();
+    const text = await callAi('請只回答「連線成功」四個字');
     el.style.color = 'var(--teal)';
-    el.textContent = '回應：' + JSON.stringify(data).slice(0, 300);
+    el.textContent = '回應：' + text.slice(0, 300);
   } catch(e) {
     el.style.color = 'var(--red)';
     el.textContent = '錯誤：' + e.message;
@@ -1727,31 +1729,8 @@ ${historyText}
 4. 全文不要出現任何「*」「#」符號。`;
 
   try {
-    const res = await fetch('https://ai-proxy.a0985180305.workers.dev', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        model: 'claude-haiku-4-5-20251001',
-        max_tokens: 5000,
-        messages: [{ role: 'user', content: prompt }]
-      })
-    });
-    const data = await res.json();
-    const text = data.content?.[0]?.text || '';
-
-    if (!text) {
-      // Show raw response for debugging
-      const errMsg = JSON.stringify(data).slice(0, 200);
-      if (btn) { btn.disabled = false; btn.textContent = btnText; }
-      const card2 = card && card.isConnected ? card : null;
-      if (card2) {
-        const dbg = document.createElement('div');
-        dbg.style.cssText = 'background:#fdf0ee;border:1px solid #f5c0ba;border-radius:6px;padding:10px;margin-top:8px;font-size:12px;color:#c0392b;word-break:break-all;';
-        dbg.textContent = '錯誤回應：' + errMsg;
-        card2.appendChild(dbg);
-      }
-      return;
-    }
+    const text = await callAi(prompt);
+    if (!text) throw new Error('AI 沒有回傳內容');
 
     // Parse 5 sections — robust split-based approach
     let reflection = '', overall = '', review = '', nextDir = '', wellness = '';
@@ -1815,7 +1794,7 @@ ${historyText}
   } catch(e) {
     console.error(e);
     if (btn) { btn.disabled = false; btn.textContent = btnText; }
-    alert(e.message === 'SESSION_CHANGED' ? '這筆調理紀錄在 AI 分析期間被改過順序或刪除，回饋沒有存入。請重新產生一次。' : 'AI 回饋取得失敗，請稍後再試');
+    alert(e.message === 'SESSION_CHANGED' ? '這筆調理紀錄在 AI 分析期間被改過順序或刪除，回饋沒有存入。請重新產生一次。' : 'AI 回饋取得失敗，請稍後再試。\n（' + e.message + '）');
   }
 };
 
