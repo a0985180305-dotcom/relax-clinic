@@ -565,8 +565,19 @@ body { font-family: 'Noto Sans TC', sans-serif; background: var(--bg); color: va
     <span class="filter-chip on" id="bk-f-all" onclick="setBkFilter('all')">全部</span>
     <span class="filter-chip" id="bk-f-glan" onclick="setBkFilter('glan')">鈞</span>
     <span class="filter-chip" id="bk-f-xuan" onclick="setBkFilter('xuan')">萱</span>
+    <button class="btn btn-sm" style="margin-left:auto" onclick="openCalCheck()">🔍 日曆檢查</button>
   </div>
   <div class="list-wrap" id="bookings-list"><div style="text-align:center;padding:30px;color:var(--text3)">載入中…</div></div>
+</div>
+
+<!-- 日曆檢查：系統怎麼判斷「鈞&萱」日曆上的行程 -->
+<div id="s-calcheck" class="screen">
+  <div class="topbar">
+    <button class="btn btn-icon btn-ghost" onclick="openBookings()">← 返回</button>
+    <h1>日曆檢查</h1>
+    <button class="btn btn-sm btn-ghost" onclick="openCalCheck(false)">↻</button>
+  </div>
+  <div class="list-wrap" id="calcheck-list"></div>
 </div>
 
 <!-- 班表設定 -->
@@ -1962,6 +1973,83 @@ function renderBookingsList() {
     (conf.length ? `<div class="section-label" style="margin:14px 0 8px">✅ 已確認（${conf.length}）</div>` +
       conf.map(b => card(b, btn(b,'completeBooking','完成') + btn(b,'declineBooking','拒絕','btn-ghost',red))).join('') : '');
 }
+// ── 日曆檢查：把 Worker 對每筆日曆行程的判斷攤開來看 ──
+let ccItems = [], ccOk = [];
+window.openCalCheck = async (push = true) => {
+  show('s-calcheck', push);
+  const el = document.getElementById('calcheck-list');
+  el.innerHTML = '<div style="text-align:center;padding:30px;color:var(--text3)">載入中…</div>';
+  try {
+    if (!THERAPIST_SHARED_SECRET) throw new Error('設定尚未載入，請重新登入後台再試');
+    const snap = await getDoc(doc(db,'scheduleTemplate','calCheckOk'));
+    ccOk = (snap.exists() && snap.data().keys) || [];
+    const res = await fetch(WORKER_URL, { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ action:'calCheck', secret: THERAPIST_SHARED_SECRET }) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || '連線失敗');
+    ccItems = data.items || [];
+    renderCalCheck();
+  } catch (e) {
+    el.innerHTML = '<div style="padding:12px;border:1px solid #e3b6ae;background:var(--red-bg);color:var(--red);border-radius:var(--radius-sm)">讀取失敗：' + esc(e.message) + '</div>';
+  }
+};
+const ccKey = it => it.kind + ':' + it.key;   // 判斷結果變了（例如整天改成有時間）就會重新提醒
+function ccWhen(it) {
+  const s = new Date(it.start), e = new Date(it.end);
+  const day = d => `${d.getMonth()+1}/${d.getDate()}（${'日一二三四五六'[d.getDay()]}）`;
+  const hm = d => String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+  if (it.allDay) { const last = new Date(e.getTime() - 1); return day(s) + (day(s) === day(last) ? '' : '～' + day(last)) + ' 整天'; }
+  return `${day(s)}${hm(s)}～${day(s) === day(e) ? '' : day(e)}${hm(e)}`;
+}
+function ccEffect(it) {
+  if (!it.who.length) return it.kind === 'free' ? '設成「有空」，不擋' : '當成提醒，不擋';
+  return it.who.length === 2 ? '兩位都擋' : it.who[0] === 'glan' ? '擋神藏（鈞）' : '擋神庭（萱）';
+}
+function renderCalCheck() {
+  const el = document.getElementById('calcheck-list');
+  // 需要確認的：同一個固定行程只列一次，附上次數
+  const group = kinds => {
+    const m = new Map();
+    for (const it of ccItems) {
+      if (!kinds.includes(it.kind) || ccOk.includes(ccKey(it))) continue;
+      const g = m.get(ccKey(it)); if (g) g.n++; else m.set(ccKey(it), { it, n: 1 });
+    }
+    return [...m.values()];
+  };
+  const red = group(['reminder']), yellow = group(['unnamed','off']);
+  const ok = ccItems.filter(it => ['named','free'].includes(it.kind) || ccOk.includes(ccKey(it)));
+  const card = (it, n, color, btn) => `<div class="client-card" style="cursor:default;border-left:4px solid ${color}">
+      <div class="client-info">
+        <div class="client-name" style="word-break:break-word">${esc(it.title)}</div>
+        <div class="client-meta">${esc(ccWhen(it))}${n > 1 ? `　等 ${n} 次` : ''}</div>
+        <div class="client-meta" style="font-weight:500">→ ${ccEffect(it)}</div>
+      </div>${btn ? `<button class="btn btn-sm" style="flex-shrink:0" data-key="${esc(ccKey(it))}" onclick="calCheckOk(this.dataset.key)">沒問題</button>` : ''}
+    </div>`;
+  const head = (t, sub) => `<div class="section-label" style="margin:10px 0 0">${t}</div><div style="font-size:12px;color:var(--text2)">${sub}</div>`;
+  el.innerHTML =
+    '<div style="font-size:13px;color:var(--text2)">未來 14 天「鈞&amp;萱」日曆的行程。要修改請到 Google 日曆改標題，再按右上 ↻。</div>' +
+    (!red.length && !yellow.length ? '<div style="text-align:center;padding:18px;color:var(--teal);font-weight:500">✅ 沒有需要確認的行程</div>' : '') +
+    (red.length ? head(`🔴 請確認：不會擋（${red.length}）`, '整天又沒寫名字，客人照樣約得到。如果是私人行程，標題開頭要加「鈞：」「萱：」或「鈞&amp;萱：」。') + red.map(g => card(g.it, g.n, 'var(--red)', true)).join('') : '') +
+    (yellow.length ? head(`🟡 沒寫名字：兩位都擋（${yellow.length}）`, '如果只是其中一位的行程，標題加上名字，另一位的時段就會放出來。') + yellow.map(g => card(g.it, g.n, '#d9a520', true)).join('') : '') +
+    (ok.length ? `<details style="margin-top:10px"><summary style="cursor:pointer;font-size:14px;padding:6px 0">🟢 判斷清楚（${ok.length}）</summary><div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">${ok.map(it => card(it, 1, 'var(--teal)', false)).join('')}</div></details>` : '') +
+    (ccOk.length ? '<button class="btn btn-sm btn-ghost" style="margin-top:8px;align-self:center" onclick="calCheckReset()">把按過「沒問題」的重新列出來</button>' : '');
+}
+// 兩位可能同時在按，所以先讀最新名單再寫回
+async function saveCcOk(change) {
+  setSyncing(true);
+  try {
+    const ref = doc(db,'scheduleTemplate','calCheckOk');
+    const snap = await getDoc(ref);
+    const next = change((snap.exists() && snap.data().keys) || []).slice(-300);
+    await setDoc(ref, { keys: next });
+    ccOk = next;
+  } catch (e) { alert('儲存失敗，請再試一次：' + e.message); }
+  finally { setSyncing(false); }
+  renderCalCheck();
+}
+window.calCheckOk = key => saveCcOk(keys => keys.includes(key) ? keys : [...keys, key]);
+window.calCheckReset = () => saveCcOk(() => []);
+
 // 已在客戶頁扣過點／已另外處理：只把預約結案，不再扣點、不發通知（避免重複扣點）
 window.settleBooking = async (id) => {
   const b = bkCache.find(x => x.id === id); if (!b) return;
