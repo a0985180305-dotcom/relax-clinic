@@ -33,6 +33,7 @@ const PLAN_CONFIG = {
 
 const SESSION_MINUTES = 50;
 const BUFFER_MINUTES = 20;  // 任一預約與前後既有預約固定間隔（需求書 §1）
+const CAL_CHECK_DAYS = 14;  // 後台「日曆檢查」往後看幾天（與客戶頁顯示天數一致）
 const MAX_DAYS_AHEAD = 31;  // 線上最遠可約天數（客戶頁目前顯示 14 天）
 const THERAPIST_NAME = { glan: '神藏', xuan: '神庭' }; // 對客戶顯示用代號（鈞=神藏、萱=神庭）
 const isTherapist = t => typeof t === 'string' && Object.hasOwn(THERAPIST_NAME, t);
@@ -81,6 +82,12 @@ export default {
       if (action === 'bEvent') {
         requireSecret(body, env);
         return cors(env, json(await handleBEvent(env, body.op, body)));
+      }
+
+      // 後台專用：日曆檢查（列出「鈞&萱」日曆行程與系統判斷結果）
+      if (action === 'calCheck') {
+        requireSecret(body, env);
+        return cors(env, json(await handleCalCheck(env)));
       }
 
       // 後台專用：AI 專家回饋（取代原本沒有上鎖的 ai-proxy）
@@ -550,35 +557,41 @@ function fitsRules(startMs, durMin, busy) {
 }
 
 // ───────────────────────────── 工具：Google 日曆行程 → 佔用區間 ─────────────────────────────
-// 判斷一筆日曆行程屬於哪位調理師：
-//  - 系統自己建的：看說明欄的「調理師：」
-//  - 手動寫的：標題含「神藏／神庭」，或以「鈞／萱」開頭（例「神藏：婉玲」「鈞&萱」）
-//  - 看不出來的：兩位都算有事（寧可少開，也不要撞期）
-function eventTherapists(ev) {
+// 標題寫了誰（業主 2026-12-20 定案）：
+//  - 神藏／神庭＝調理行程，寫在標題哪裡都算（例「神藏：王小姐」「神藏&神庭：夫妻」「要改！神庭：王小姐」）
+//  - 鈞／萱＝私人行程，只認標題開頭（例「鈞：爬山」「鈞&萱：公休」），避免客人或家人名字含「萱」被誤認
+function titleTherapists(title) {
+  const t = String(title || '').replace(/^\s*【[^】]*】\s*/, '');
+  const m = t.match(/^\s*((?:神藏|神庭|鈞|萱)(?:\s*[&＆+＋、,，\/和與跟]?\s*(?:神藏|神庭|鈞|萱))*)(?=\s*[：:\-－–—_]|\s|休|公休|請假|出國|不在|$)/);
+  const lead = m ? m[1] : '';
+  const out = [];
+  if (t.includes('神藏') || lead.includes('鈞')) out.push('glan');
+  if (t.includes('神庭') || lead.includes('萱')) out.push('xuan');
+  return out;
+}
+const OFF_WORDS = /(?<!退)休|請假|不在|出國|不開放|公出/;
+// 判斷一筆日曆行程擋誰、擋多久。客人看到的時段與後台「日曆檢查」都用這一個函式，兩邊才不會不一致。
+// 回傳 { who:[...], span:[startMs,endMs], kind }；沒有時間的資料或已取消回 null。kind：
+//  named    標題有寫名字（或系統建立的預約）→ 擋那一位／兩位；整天的就擋整天
+//  off      整天、沒寫名字，但有「休／請假／出國…」→ 兩位都擋
+//  unnamed  有填時間但沒寫名字 → 兩位都擋（寧可少開，也不要撞期）
+//  reminder 整天又沒寫名字 → 個人提醒，不擋
+//  free     有填時間、在日曆上設成「有空」→ 不擋
+function classifyEvent(ev) {
+  if (!ev || ev.status === 'cancelled' || !ev.start || !ev.end) return null;
   const both = ['glan', 'xuan'];
   const desc = String(ev.description || '');
   const sys = desc.startsWith('系統線上預約') ? desc.match(/調理師：(神藏|神庭)/) : null;
-  if (sys) return [sys[1] === '神藏' ? 'glan' : 'xuan'];
-  const t = String(ev.summary || '').replace(/^\s*【[^】]*】\s*/, '');
-  let g = t.includes('神藏'), x = t.includes('神庭');
-  if (!g && !x) {
-    const m = t.match(/^\s*(鈞|萱)\s*(?:[&＆+＋、,，\/和與]\s*(鈞|萱)\s*)?(?=[：:\-－—_\s]|休|$)/);
-    if (m) { g = m[1] === '鈞' || m[2] === '鈞'; x = m[1] === '萱' || m[2] === '萱'; }
-  }
-  return g === x ? both : [g ? 'glan' : 'xuan'];
-}
-// 一筆日曆行程佔用的 [start, end)；不佔用回 null。
-//  - 有時間的行程：除非在日曆上標成「有空」，否則都算佔用
-//  - 整天的行程：日曆預設標「有空」，所以標題有休假字樣也算佔用；單純備忘（如「繳房租」）不擋
-function eventInterval(ev) {
-  if (!ev || ev.status === 'cancelled' || !ev.start || !ev.end) return null;
-  const free = ev.transparency === 'transparent';
+  const names = sys ? [sys[1] === '神藏' ? 'glan' : 'xuan'] : titleTherapists(ev.summary);
   if (ev.start.dateTime && ev.end.dateTime) {
-    return free ? null : [new Date(ev.start.dateTime).getTime(), new Date(ev.end.dateTime).getTime()];
+    const span = [new Date(ev.start.dateTime).getTime(), new Date(ev.end.dateTime).getTime()];
+    if (ev.transparency === 'transparent') return { who: [], span, kind: 'free' };
+    return names.length ? { who: names, span, kind: 'named' } : { who: both, span, kind: 'unnamed' };
   }
   if (ev.start.date && ev.end.date) {
-    if (free && !/休|請假|不在|出國|不開放|公出/.test(String(ev.summary || ''))) return null;
-    return [new Date(ev.start.date + 'T00:00:00+08:00').getTime(), new Date(ev.end.date + 'T00:00:00+08:00').getTime()];
+    const span = [new Date(ev.start.date + 'T00:00:00+08:00').getTime(), new Date(ev.end.date + 'T00:00:00+08:00').getTime()];
+    if (names.length) return { who: names, span, kind: 'named' };
+    return OFF_WORDS.test(String(ev.summary || '')) ? { who: both, span, kind: 'off' } : { who: [], span, kind: 'reminder' };
   }
   return null;
 }
@@ -587,7 +600,29 @@ async function calendarBusy(env, therapist, fromMs, toMs) {
   if (!env.GOOGLE_CALENDAR_ID) return [];
   const pad = BUFFER_MINUTES * 60000;
   const events = await calListRaw(env, env.GOOGLE_CALENDAR_ID, new Date(fromMs - pad).toISOString(), new Date(toMs + pad).toISOString());
-  return events.filter(ev => eventTherapists(ev).includes(therapist)).map(eventInterval).filter(Boolean);
+  return events.map(classifyEvent).filter(c => c && c.who.includes(therapist)).map(c => c.span);
+}
+// 後台專用「日曆檢查」：列出未來 14 天每筆行程，以及系統判斷會擋誰
+async function handleCalCheck(env) {
+  if (!env.GOOGLE_CALENDAR_ID) throw httpErr(500, '尚未設定 Google 日曆');
+  const from = startOfTodayTW().getTime();
+  const events = await calListRaw(env, env.GOOGLE_CALENDAR_ID, new Date(from).toISOString(), new Date(from + CAL_CHECK_DAYS * 86400000).toISOString());
+  const items = [];
+  for (const ev of events) {
+    const c = classifyEvent(ev);
+    if (!c) continue;
+    items.push({
+      key: ev.recurringEventId || ev.id || '',   // 固定行程整串共用一個編號，按一次「沒問題」就全部記住
+      title: ev.summary || '（沒有標題）',
+      start: new Date(c.span[0]).toISOString(),
+      end: new Date(c.span[1]).toISOString(),
+      allDay: !!ev.start.date,
+      recurring: !!ev.recurringEventId,
+      who: c.who,
+      kind: c.kind,
+    });
+  }
+  return { days: CAL_CHECK_DAYS, items };
 }
 
 // ───────────────────────────── 工具：班表 ─────────────────────────────
